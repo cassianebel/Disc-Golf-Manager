@@ -11,7 +11,7 @@
         "expo-camera",
         {
           "cameraPermission": "Allow Disc Golf Manager to use your camera to photograph discs.",
-          "microphonePermission": false,
+          "microphonePermission": "Allow Disc Golf Manager to listen for voice search commands.",
           "recordAudioAndroid": false
         }
       ],
@@ -19,6 +19,13 @@
         "expo-ocr-kit",
         {
           "cameraPermission": "Allow Disc Golf Manager to use your camera to photograph discs."
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow Disc Golf Manager to listen for voice search commands.",
+          "speechRecognitionPermission": "Allow speech recognition to find discs in your bag."
         }
       ]
     ],

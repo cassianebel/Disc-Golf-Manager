@@ -62,12 +62,30 @@ document storage and saves its path and disc details locally with AsyncStorage.
 The inventory and photos remain available after app restarts, but are not
 synced across devices and are removed if the app is uninstalled. The Python
 server is used for catalog lookup only; the bag is stored on the device.
-Use **Delete** on a bag card to remove that disc and its saved photo after
+Use **Edit** on a bag card to update its brand, name, type, flight numbers, or
+notes; choose **Take a new photo** to preview a replacement image. The new
+photo is saved along with the other edits, and canceling disc edits discards
+the replacement. Use **Delete** to remove that disc and its saved photo after
 confirmation.
 
+On the home screen, tap **Voice search your bag** and say a request such as
+“show me my putters” to filter discs by their brand, name, or type. Tap **Clear**
+to show the full bag again. Voice search uses the device's speech-recognition
+service, which may process speech online depending on the device; the app does
+not save audio recordings.
+
 AsyncStorage and FileSystem include native code, so rebuild and reinstall your
-development build after installing these packages. JavaScript-only changes can
-be picked up by the development server.
+development build after installing these packages or changing native plugins.
+Voice search also needs a rebuilt development build for its native module and
+microphone/speech-recognition permissions. Apply the plugin to the native
+project and rebuild/install on an iPhone with:
+
+```sh
+npx expo prebuild --platform ios
+npx expo run:ios --device
+```
+
+JavaScript-only changes can be picked up by the development server.
 
 ## TryDiscs lookup during local development
 

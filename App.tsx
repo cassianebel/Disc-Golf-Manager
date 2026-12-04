@@ -1,5 +1,9 @@
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { recognizeText } from "expo-ocr-kit";
+import {
+  ExpoSpeechRecognitionModule,
+  useSpeechRecognitionEvent,
+} from "expo-speech-recognition";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useEffect, useRef, useState, type ElementRef } from "react";
@@ -26,11 +30,18 @@ import {
   View,
 } from "react-native";
 
-type CameraScreenProps = {
-  onCancel: () => void;
-  onPhotoCaptured: (uri: string) => void;
-  onTextRecognized: (text: string) => void;
-};
+type CameraScreenProps =
+  | {
+      mode: "add";
+      onCancel: () => void;
+      onPhotoCaptured: (uri: string) => void;
+      onTextRecognized: (text: string) => void;
+    }
+  | {
+      mode: "replace-photo";
+      onCancel: () => void;
+      onPhotoConfirmed: (uri: string) => Promise<void>;
+    };
 
 type CatalogSearchResponse = {
   matches: Record<string, unknown>[];
@@ -66,6 +77,16 @@ const NUMERIC_DISC_FIELDS = new Set([
   "fade",
   "stability",
 ]);
+const CORE_DISC_FIELDS = [
+  "brand",
+  "name",
+  "type",
+  "speed",
+  "glide",
+  "turn",
+  "fade",
+  "notes",
+];
 
 function isNumericDiscField(field: EditableDiscField): boolean {
   return (
@@ -102,13 +123,15 @@ function getEditableDiscFields(
       label: formatFieldLabel(key),
       originalValue: value,
     }));
-  if (!fields.some((field) => field.name.toLowerCase() === "notes")) {
-    fields.push({
-      path: "notes",
-      name: "notes",
-      label: "Notes",
-      originalValue: "",
-    });
+  for (const name of CORE_DISC_FIELDS) {
+    if (!fields.some((field) => field.name.toLowerCase() === name)) {
+      fields.push({
+        path: name,
+        name,
+        label: formatFieldLabel(name),
+        originalValue: "",
+      });
+    }
   }
   return fields;
 }
@@ -179,7 +202,7 @@ function buildEditedDiscRecord(
   disc: Record<string, unknown>,
   values: Record<string, string>,
 ): Record<string, unknown> {
-  const editedDisc = Object.fromEntries(
+  const editedDisc: Record<string, unknown> = Object.fromEntries(
     Object.entries(disc).map(([key, value]) => {
       if (!isEditableDiscField(key)) {
         return [key, value];
@@ -193,10 +216,82 @@ function buildEditedDiscRecord(
       return [key, parseDiscFormValue(field, values[field.path] ?? "")];
     }),
   );
-  if (!Object.keys(disc).some((key) => key.toLowerCase() === "notes")) {
-    editedDisc.notes = values.notes ?? "";
+  for (const field of getEditableDiscFields(disc)) {
+    if (!Object.keys(disc).some((key) => key.toLowerCase() === field.name)) {
+      editedDisc[field.path] = parseDiscFormValue(
+        field,
+        values[field.path] ?? "",
+      );
+    }
   }
   return editedDisc;
+}
+
+const VOICE_SEARCH_COMMAND_WORDS = new Set([
+  "a",
+  "all",
+  "are",
+  "bag",
+  "disc",
+  "discs",
+  "do",
+  "find",
+  "for",
+  "have",
+  "i",
+  "in",
+  "is",
+  "me",
+  "my",
+  "of",
+  "please",
+  "search",
+  "show",
+  "the",
+  "there",
+  "what",
+]);
+
+function normalizeVoiceSearchTerm(term: string): string {
+  if (/^putt(?:er)?s?$/.test(term)) {
+    return "putt";
+  }
+  if (/^(?:mid|mids|midrange|midranges)$/.test(term)) {
+    return "midrange";
+  }
+  if (/^drivers?$/.test(term)) {
+    return "driver";
+  }
+  if (/^fairways?$/.test(term)) {
+    return "fairway";
+  }
+  if (/^approaches?$/.test(term)) {
+    return "approach";
+  }
+  return term.endsWith("s") && term.length > 3 ? term.slice(0, -1) : term;
+}
+
+function getVoiceSearchTerms(query: string): string[] {
+  return query
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((term) => term && !VOICE_SEARCH_COMMAND_WORDS.has(term))
+    .map(normalizeVoiceSearchTerm);
+}
+
+function matchesVoiceSearch(disc: LocalDisc, query: string): boolean {
+  const searchTerms = getVoiceSearchTerms(query);
+  if (searchTerms.length === 0) {
+    return true;
+  }
+
+  const searchableText = [disc.brand, disc.name, disc.type]
+    .filter((value): value is string => typeof value === "string")
+    .join(" ")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ");
+  return searchTerms.every((term) => searchableText.includes(term));
 }
 
 type DiscFormInputProps = {
@@ -258,11 +353,8 @@ function DiscFormInput({
   );
 }
 
-function CameraScreen({
-  onCancel,
-  onPhotoCaptured,
-  onTextRecognized,
-}: CameraScreenProps) {
+function CameraScreen(props: CameraScreenProps) {
+  const { onCancel } = props;
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView>(null);
   const [cameraReady, setCameraReady] = useState(false);
@@ -298,7 +390,9 @@ function CameraScreen({
 
       setCameraReady(false);
       setPhotoUri(photo.uri);
-      onPhotoCaptured(photo.uri);
+      if (props.mode === "add") {
+        props.onPhotoCaptured(photo.uri);
+      }
     } catch {
       setError("We couldn't take the photo. Please try again.");
     } finally {
@@ -314,10 +408,26 @@ function CameraScreen({
     setError(null);
     setIsRecognizingText(true);
 
+    if (props.mode === "replace-photo") {
+      try {
+        await props.onPhotoConfirmed(photoUri);
+        onCancel();
+      } catch (error) {
+        setError(
+          error instanceof Error
+            ? `Couldn't save the new photo: ${error.message}`
+            : "Couldn't save the new photo. Please try again.",
+        );
+      } finally {
+        setIsRecognizingText(false);
+      }
+      return;
+    }
+
     try {
       const result = await recognizeText(photoUri);
       setIsRecognizingText(false);
-      onTextRecognized(result.text.trim());
+      props.onTextRecognized(result.text.trim());
       onCancel();
     } catch {
       setIsRecognizingText(false);
@@ -386,18 +496,28 @@ function CameraScreen({
       <View style={styles.header}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Cancel adding a disc"
+          accessibilityLabel={
+            props.mode === "add"
+              ? "Cancel adding a disc"
+              : "Cancel photo update"
+          }
           onPress={onCancel}
           style={styles.backButton}
         >
           <Text style={styles.backButtonLabel}>Cancel</Text>
         </Pressable>
-        <Text style={styles.headerTitle}>Add a disc</Text>
+        <Text style={styles.headerTitle}>
+          {props.mode === "add" ? "Add a disc" : "Update disc photo"}
+        </Text>
         <View style={styles.headerSpacer} />
       </View>
 
       <Text style={styles.cameraHint}>
-        {photoUri ? "Here's your disc photo" : "Place your disc in the frame"}
+        {photoUri
+          ? props.mode === "add"
+            ? "Here's your disc photo"
+            : "Preview the replacement photo"
+          : "Place your disc in the frame"}
       </Text>
 
       <View style={styles.cameraFrame}>
@@ -459,17 +579,25 @@ function CameraScreen({
             {isRecognizingText ? (
               <View style={styles.buttonProgress}>
                 <ActivityIndicator color="#fff" size="small" />
-                <Text style={styles.primaryButtonText}>Reading text…</Text>
+                <Text style={styles.primaryButtonText}>
+                  {props.mode === "add" ? "Reading text…" : "Saving photo…"}
+                </Text>
               </View>
             ) : (
-              <Text style={styles.primaryButtonText}>Done</Text>
+              <Text style={styles.primaryButtonText}>
+                {props.mode === "add" ? "Done" : "Use Photo"}
+              </Text>
             )}
           </Pressable>
         </View>
       ) : (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Take disc photo"
+          accessibilityLabel={
+            props.mode === "add"
+              ? "Take disc photo"
+              : "Take replacement disc photo"
+          }
           disabled={!cameraReady || isTakingPhoto}
           onPress={() => void takePhoto()}
           style={({ pressed }) => [
@@ -492,6 +620,7 @@ export default function App() {
   const scrollOffset = useRef(0);
   const ignoreFocusSelectAll = useRef(false);
   const [showCamera, setShowCamera] = useState(false);
+  const [cameraMode, setCameraMode] = useState<"add" | "replace-photo">("add");
   const [lastPhotoUri, setLastPhotoUri] = useState<string | null>(null);
   const [recognizedWords, setRecognizedWords] = useState<string[]>([]);
   const [selectedWords, setSelectedWords] = useState<boolean[]>([]);
@@ -518,6 +647,62 @@ export default function App() {
   const [bagLoadError, setBagLoadError] = useState<string | null>(null);
   const [lastAddedDisc, setLastAddedDisc] = useState<LocalDisc | null>(null);
   const [deletingDiscId, setDeletingDiscId] = useState<string | null>(null);
+  const [editingDiscId, setEditingDiscId] = useState<string | null>(null);
+  const [editDiscFormValues, setEditDiscFormValues] = useState<
+    Record<string, string>
+  >({});
+  const [editPhotoUri, setEditPhotoUri] = useState<string | null>(null);
+  const [editDiscError, setEditDiscError] = useState<string | null>(null);
+  const [savingEditDiscId, setSavingEditDiscId] = useState<string | null>(null);
+  const [isVoiceSearchListening, setIsVoiceSearchListening] = useState(false);
+  const [voiceSearchQuery, setVoiceSearchQuery] = useState<string | null>(null);
+  const [voiceSearchError, setVoiceSearchError] = useState<string | null>(null);
+
+  useSpeechRecognitionEvent("start", () => {
+    setIsVoiceSearchListening(true);
+  });
+  useSpeechRecognitionEvent("end", () => {
+    setIsVoiceSearchListening(false);
+  });
+  useSpeechRecognitionEvent("result", (event) => {
+    if (!event.isFinal) {
+      return;
+    }
+
+    const transcript = event.results[0]?.transcript.trim();
+    if (!transcript) {
+      setVoiceSearchError(
+        "No speech was recognized. Tap the button to try again.",
+      );
+      return;
+    }
+    setVoiceSearchQuery(transcript);
+    setVoiceSearchError(null);
+  });
+  useSpeechRecognitionEvent("nomatch", () => {
+    setVoiceSearchError(
+      "No speech was recognized. Tap the button to try again.",
+    );
+  });
+  useSpeechRecognitionEvent("error", (event) => {
+    setIsVoiceSearchListening(false);
+    if (event.error === "aborted") {
+      return;
+    }
+    if (event.error === "not-allowed") {
+      setVoiceSearchError(
+        "Allow microphone and speech recognition access in Settings to use voice search.",
+      );
+      return;
+    }
+    if (event.error === "no-speech" || event.error === "speech-timeout") {
+      setVoiceSearchError(
+        "No speech was recognized. Tap the button to try again.",
+      );
+      return;
+    }
+    setVoiceSearchError(`Voice search failed: ${event.message || event.error}`);
+  });
 
   useEffect(() => {
     const subscription = Keyboard.addListener("keyboardDidShow", (event) => {
@@ -554,6 +739,51 @@ export default function App() {
     if (focusedTextInputRef.current === input) {
       focusedTextInputRef.current = null;
     }
+  }
+
+  async function startBagVoiceSearch() {
+    setVoiceSearchError(null);
+    setVoiceSearchQuery(null);
+
+    if (!ExpoSpeechRecognitionModule.isRecognitionAvailable()) {
+      setVoiceSearchError(
+        "Speech recognition is not available on this device.",
+      );
+      return;
+    }
+
+    try {
+      const permission =
+        await ExpoSpeechRecognitionModule.requestPermissionsAsync();
+      if (!permission.granted) {
+        setVoiceSearchError(
+          "Allow microphone and speech recognition access in Settings to use voice search.",
+        );
+        return;
+      }
+
+      ExpoSpeechRecognitionModule.start({
+        lang: "en-US",
+        interimResults: false,
+        continuous: false,
+        iosTaskHint: "search",
+      });
+    } catch (error) {
+      setIsVoiceSearchListening(false);
+      setVoiceSearchError(
+        error instanceof Error
+          ? `Could not start voice search: ${error.message}`
+          : "Could not start voice search. Try again.",
+      );
+    }
+  }
+
+  function toggleBagVoiceSearch() {
+    if (isVoiceSearchListening) {
+      ExpoSpeechRecognitionModule.stop();
+      return;
+    }
+    void startBagVoiceSearch();
   }
 
   useEffect(() => {
@@ -793,6 +1023,124 @@ export default function App() {
     );
   }
 
+  function startEditingDisc(disc: LocalDisc) {
+    Keyboard.dismiss();
+    setEditingDiscId(disc.disc_id);
+    setEditDiscFormValues(toDiscFormValues(disc));
+    setEditPhotoUri(null);
+    setEditDiscError(null);
+  }
+
+  function cancelEditingDisc() {
+    Keyboard.dismiss();
+    if (editPhotoUri) {
+      try {
+        removeStoredPhoto(editPhotoUri);
+      } catch (error) {
+        Alert.alert(
+          "Couldn't discard replacement photo",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      }
+    }
+    setEditingDiscId(null);
+    setEditDiscFormValues({});
+    setEditPhotoUri(null);
+    setEditDiscError(null);
+  }
+
+  async function stageDiscPhoto(disc: LocalDisc, sourceUri: string) {
+    if (
+      isBagLoading ||
+      bagLoadError ||
+      editingDiscId !== disc.disc_id ||
+      savingEditDiscId !== null
+    ) {
+      throw new Error("This disc is no longer available to edit.");
+    }
+
+    const stagedPhotoUri = await saveDiscPhoto(
+      sourceUri,
+      `${disc.disc_id}-edit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+    const previousStagedPhotoUri = editPhotoUri;
+    setEditPhotoUri(stagedPhotoUri);
+
+    if (previousStagedPhotoUri) {
+      try {
+        removeStoredPhoto(previousStagedPhotoUri);
+      } catch (error) {
+        Alert.alert(
+          "New photo selected, but old draft cleanup failed",
+          error instanceof Error ? error.message : "Please try again.",
+        );
+      }
+    }
+  }
+
+  async function saveDiscEdit(disc: LocalDisc) {
+    if (
+      isBagLoading ||
+      bagLoadError ||
+      savingEditDiscId !== null ||
+      editingDiscId !== disc.disc_id
+    ) {
+      return;
+    }
+
+    let updatedDisc: LocalDisc;
+    try {
+      updatedDisc = {
+        ...disc,
+        ...buildEditedDiscRecord(disc, editDiscFormValues),
+        ...(editPhotoUri ? { photo_uri: editPhotoUri } : {}),
+      };
+    } catch (error) {
+      setEditDiscError(
+        error instanceof Error ? error.message : "Check the disc details.",
+      );
+      return;
+    }
+
+    setSavingEditDiscId(disc.disc_id);
+    setEditDiscError(null);
+    Keyboard.dismiss();
+    try {
+      const nextBag = bagDiscs.map((bagDisc) =>
+        bagDisc.disc_id === disc.disc_id ? updatedDisc : bagDisc,
+      );
+      await saveLocalBag(nextBag);
+      setBagDiscs(nextBag);
+      if (lastAddedDisc?.disc_id === disc.disc_id) {
+        setLastAddedDisc(updatedDisc);
+      }
+      setEditingDiscId(null);
+      setEditDiscFormValues({});
+      setEditPhotoUri(null);
+
+      if (
+        editPhotoUri &&
+        typeof disc.photo_uri === "string" &&
+        disc.photo_uri !== editPhotoUri
+      ) {
+        try {
+          removeStoredPhoto(disc.photo_uri);
+        } catch (error) {
+          Alert.alert(
+            "Disc updated, but old photo cleanup failed",
+            error instanceof Error ? error.message : "Please try again.",
+          );
+        }
+      }
+    } catch (error) {
+      setEditDiscError(
+        error instanceof Error ? error.message : "Could not save this disc.",
+      );
+    } finally {
+      setSavingEditDiscId(null);
+    }
+  }
+
   async function deleteDiscFromBag(disc: LocalDisc) {
     if (isBagLoading || bagLoadError || deletingDiscId !== null) {
       return;
@@ -832,9 +1180,45 @@ export default function App() {
     }
   }
 
+  const visibleBagDiscs =
+    voiceSearchQuery === null
+      ? bagDiscs
+      : bagDiscs.filter((disc) => matchesVoiceSearch(disc, voiceSearchQuery));
+
   if (showCamera) {
+    if (cameraMode === "replace-photo") {
+      const disc = bagDiscs.find(
+        (bagDisc) => bagDisc.disc_id === editingDiscId,
+      );
+      if (!disc) {
+        return (
+          <SafeAreaView style={styles.centeredScreen}>
+            <Text style={styles.permissionTitle}>
+              This disc is no longer available.
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setShowCamera(false)}
+              style={[styles.primaryButton, styles.permissionButton]}
+            >
+              <Text style={styles.primaryButtonText}>Go back</Text>
+            </Pressable>
+          </SafeAreaView>
+        );
+      }
+
+      return (
+        <CameraScreen
+          mode="replace-photo"
+          onCancel={() => setShowCamera(false)}
+          onPhotoConfirmed={(uri) => stageDiscPhoto(disc, uri)}
+        />
+      );
+    }
+
     return (
       <CameraScreen
+        mode="add"
         onCancel={() => setShowCamera(false)}
         onPhotoCaptured={(uri) => {
           setLastPhotoUri(uri);
@@ -1198,7 +1582,10 @@ export default function App() {
 
                 <Pressable
                   accessibilityRole="button"
-                  onPress={() => setShowCamera(true)}
+                  onPress={() => {
+                    setCameraMode("add");
+                    setShowCamera(true);
+                  }}
                   style={({ pressed }) => [
                     styles.addButton,
                     pressed && styles.pressedButton,
@@ -1206,18 +1593,81 @@ export default function App() {
                 >
                   <Text style={styles.addButtonLabel}>+ add disc</Text>
                 </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    isVoiceSearchListening
+                      ? "Stop voice search"
+                      : "Search your bag by voice"
+                  }
+                  accessibilityHint="Say a disc type, such as show me my putters."
+                  accessibilityState={{
+                    disabled:
+                      isBagLoading ||
+                      Boolean(bagLoadError) ||
+                      bagDiscs.length === 0,
+                  }}
+                  disabled={
+                    isBagLoading ||
+                    Boolean(bagLoadError) ||
+                    bagDiscs.length === 0
+                  }
+                  onPress={toggleBagVoiceSearch}
+                  style={({ pressed }) => [
+                    styles.voiceSearchButton,
+                    (isBagLoading ||
+                      Boolean(bagLoadError) ||
+                      bagDiscs.length === 0) &&
+                      styles.disabledVoiceSearchButton,
+                    pressed &&
+                      !isBagLoading &&
+                      !bagLoadError &&
+                      bagDiscs.length > 0 &&
+                      styles.pressedButton,
+                  ]}
+                >
+                  <Text style={styles.voiceSearchButtonLabel}>
+                    {isVoiceSearchListening
+                      ? "Listening… Tap to finish"
+                      : "Voice search your bag"}
+                  </Text>
+                  {!isVoiceSearchListening ? (
+                    <Text style={styles.voiceSearchButtonHint}>
+                      Try “show me my putters”
+                    </Text>
+                  ) : null}
+                </Pressable>
+                {voiceSearchError ? (
+                  <Text accessibilityRole="alert" style={styles.errorText}>
+                    {voiceSearchError}
+                  </Text>
+                ) : null}
                 {lastAddedDisc ? (
                   <View style={styles.savedDiscCard}>
-                    <Text style={styles.savedDiscTitle}>
-                      Disc added to your bag
-                    </Text>
-                    <Text style={styles.savedDiscName}>
-                      {[lastAddedDisc.brand, lastAddedDisc.name]
-                        .filter(
-                          (value): value is string => typeof value === "string",
-                        )
-                        .join(" ") || "Disc"}
-                    </Text>
+                    <View style={styles.savedDiscContent}>
+                      <Text style={styles.savedDiscTitle}>
+                        Disc added to your bag
+                      </Text>
+                      <Text style={styles.savedDiscName}>
+                        {[lastAddedDisc.brand, lastAddedDisc.name]
+                          .filter(
+                            (value): value is string =>
+                              typeof value === "string",
+                          )
+                          .join(" ") || "Disc"}
+                      </Text>
+                    </View>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Dismiss disc added notification"
+                      onPress={() => setLastAddedDisc(null)}
+                      style={({ pressed }) => [
+                        styles.dismissSavedDiscButton,
+                        pressed && styles.pressedButton,
+                      ]}
+                    >
+                      <Text style={styles.dismissSavedDiscButtonText}>×</Text>
+                    </Pressable>
                   </View>
                 ) : null}
                 {isBagLoading ? (
@@ -1233,8 +1683,41 @@ export default function App() {
                 ) : null}
                 {bagDiscs.length > 0 ? (
                   <View style={styles.bagDiscList}>
-                    <Text style={styles.queryTitle}>Your Bag</Text>
-                    {bagDiscs.map((disc) => {
+                    <View style={styles.bagSearchHeading}>
+                      <Text style={styles.queryTitle}>Your Bag</Text>
+                      {voiceSearchQuery !== null ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Clear voice search"
+                          onPress={() => setVoiceSearchQuery(null)}
+                          style={styles.clearVoiceSearchButton}
+                        >
+                          <Text style={styles.clearVoiceSearchButtonText}>
+                            Clear
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                    {voiceSearchQuery !== null ? (
+                      <Text style={styles.queryInstructions}>
+                        {visibleBagDiscs.length}{" "}
+                        {visibleBagDiscs.length === 1 ? "match" : "matches"} for
+                        “{voiceSearchQuery}”
+                      </Text>
+                    ) : null}
+                    {voiceSearchQuery !== null &&
+                    visibleBagDiscs.length === 0 ? (
+                      <Text style={styles.noBagSearchResults}>
+                        No discs in your bag matched that search.
+                      </Text>
+                    ) : null}
+                    {visibleBagDiscs.map((disc) => {
+                      const isEditing = editingDiscId === disc.disc_id;
+                      const isSavingEdit = savingEditDiscId === disc.disc_id;
+                      const photoUri =
+                        isEditing && editPhotoUri
+                          ? editPhotoUri
+                          : disc.photo_uri;
                       const discName =
                         [disc.brand, disc.name]
                           .filter(
@@ -1257,10 +1740,10 @@ export default function App() {
 
                       return (
                         <View key={disc.disc_id} style={styles.bagDiscCard}>
-                          {typeof disc.photo_uri === "string" ? (
+                          {typeof photoUri === "string" ? (
                             <Image
                               accessibilityLabel={`Photo of ${discName}`}
-                              source={{ uri: disc.photo_uri }}
+                              source={{ uri: photoUri }}
                               resizeMode="cover"
                               style={styles.bagDiscImage}
                             />
@@ -1268,59 +1751,267 @@ export default function App() {
                             <View style={styles.bagDiscImagePlaceholder} />
                           )}
                           <View style={styles.bagDiscContent}>
-                            <Text style={styles.bagDiscName}>{discName}</Text>
-                            {typeof disc.type === "string" ? (
-                              <Text style={styles.bagDiscDetails}>
-                                {disc.type}
-                              </Text>
-                            ) : null}
-                            {flightNumbers.length > 0 ? (
-                              <View style={styles.bagFlightNumberRow}>
-                                {flightNumbers.map(({ field, value }) => (
-                                  <View
-                                    key={field}
-                                    style={styles.bagFlightNumber}
+                            {isEditing ? (
+                              <>
+                                <Text style={styles.bagDiscName}>
+                                  Edit Disc Details
+                                </Text>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Take a new photo of ${discName}`}
+                                  disabled={isSavingEdit}
+                                  onPress={() => {
+                                    setCameraMode("replace-photo");
+                                    setShowCamera(true);
+                                  }}
+                                  style={({ pressed }) => [
+                                    styles.changeDiscPhotoButton,
+                                    isSavingEdit && styles.disabledButton,
+                                    pressed &&
+                                      !isSavingEdit &&
+                                      styles.pressedButton,
+                                  ]}
+                                >
+                                  <Text
+                                    style={styles.changeDiscPhotoButtonText}
                                   >
-                                    <Text style={styles.bagFlightNumberText}>
-                                      {value}
+                                    {editPhotoUri
+                                      ? "Retake photo"
+                                      : "Take a new photo"}
+                                  </Text>
+                                </Pressable>
+                                {editPhotoUri ? (
+                                  <Text style={styles.queryInstructions}>
+                                    The replacement photo will save with your
+                                    disc changes.
+                                  </Text>
+                                ) : null}
+                                {getDiscFormRows(
+                                  getEditableDiscFields(disc),
+                                ).map((row) => {
+                                  if (row.kind === "flight-numbers") {
+                                    return (
+                                      <View
+                                        key="flight-numbers"
+                                        style={styles.flightNumberRow}
+                                      >
+                                        {row.fields.map((field) => (
+                                          <DiscFormInput
+                                            key={field.path}
+                                            compact
+                                            field={field}
+                                            onChangeText={(value) => {
+                                              setEditDiscFormValues(
+                                                (currentValues) => ({
+                                                  ...currentValues,
+                                                  [field.path]: value,
+                                                }),
+                                              );
+                                              setEditDiscError(null);
+                                            }}
+                                            onInputBlur={handleTextInputBlur}
+                                            onInputFocus={handleTextInputFocus}
+                                            value={
+                                              editDiscFormValues[field.path] ??
+                                              ""
+                                            }
+                                          />
+                                        ))}
+                                      </View>
+                                    );
+                                  }
+
+                                  const { field } = row;
+                                  return (
+                                    <DiscFormInput
+                                      key={field.path}
+                                      field={field}
+                                      onChangeText={(value) => {
+                                        setEditDiscFormValues(
+                                          (currentValues) => ({
+                                            ...currentValues,
+                                            [field.path]: value,
+                                          }),
+                                        );
+                                        setEditDiscError(null);
+                                      }}
+                                      onInputBlur={handleTextInputBlur}
+                                      onInputFocus={handleTextInputFocus}
+                                      value={
+                                        editDiscFormValues[field.path] ?? ""
+                                      }
+                                    />
+                                  );
+                                })}
+                                {editDiscError ? (
+                                  <Text
+                                    accessibilityRole="alert"
+                                    style={styles.errorText}
+                                  >
+                                    {editDiscError}
+                                  </Text>
+                                ) : null}
+                                <View style={styles.bagDiscActions}>
+                                  <Pressable
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Save changes to ${discName}`}
+                                    disabled={
+                                      isSavingEdit ||
+                                      Boolean(bagLoadError) ||
+                                      isBagLoading
+                                    }
+                                    onPress={() => void saveDiscEdit(disc)}
+                                    style={({ pressed }) => [
+                                      styles.editDiscButton,
+                                      (isSavingEdit ||
+                                        Boolean(bagLoadError) ||
+                                        isBagLoading) &&
+                                        styles.disabledButton,
+                                      pressed &&
+                                        !isSavingEdit &&
+                                        styles.pressedButton,
+                                    ]}
+                                  >
+                                    {isSavingEdit ? (
+                                      <ActivityIndicator
+                                        color="#fff"
+                                        size="small"
+                                      />
+                                    ) : (
+                                      <Text style={styles.editDiscButtonText}>
+                                        Save
+                                      </Text>
+                                    )}
+                                  </Pressable>
+                                  <Pressable
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Cancel editing ${discName}`}
+                                    disabled={savingEditDiscId !== null}
+                                    onPress={cancelEditingDisc}
+                                    style={({ pressed }) => [
+                                      styles.cancelEditDiscButton,
+                                      pressed &&
+                                        savingEditDiscId === null &&
+                                        styles.pressedButton,
+                                    ]}
+                                  >
+                                    <Text
+                                      style={styles.cancelEditDiscButtonText}
+                                    >
+                                      Cancel
                                     </Text>
-                                  </View>
-                                ))}
-                              </View>
-                            ) : null}
-                            {typeof disc.notes === "string" &&
-                            disc.notes.trim() ? (
-                              <Text
-                                numberOfLines={2}
-                                style={styles.bagDiscNotes}
-                              >
-                                {disc.notes}
-                              </Text>
-                            ) : null}
-                          </View>
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={`Delete ${discName} from bag`}
-                            accessibilityState={{
-                              disabled: deletingDiscId !== null,
-                            }}
-                            disabled={deletingDiscId !== null}
-                            onPress={() => confirmDeleteDisc(disc, discName)}
-                            style={({ pressed }) => [
-                              styles.deleteDiscButton,
-                              pressed &&
-                                deletingDiscId === null &&
-                                styles.pressedButton,
-                            ]}
-                          >
-                            {deletingDiscId === disc.disc_id ? (
-                              <ActivityIndicator color="#a33a32" size="small" />
+                                  </Pressable>
+                                </View>
+                              </>
                             ) : (
-                              <Text style={styles.deleteDiscButtonText}>
-                                Delete
-                              </Text>
+                              <>
+                                <Text style={styles.bagDiscName}>
+                                  {discName}
+                                </Text>
+                                {typeof disc.type === "string" ? (
+                                  <Text style={styles.bagDiscDetails}>
+                                    {disc.type}
+                                  </Text>
+                                ) : null}
+                                {flightNumbers.length > 0 ? (
+                                  <View style={styles.bagFlightNumberRow}>
+                                    {flightNumbers.map(({ field, value }) => (
+                                      <View
+                                        key={field}
+                                        style={styles.bagFlightNumber}
+                                      >
+                                        <Text
+                                          style={styles.bagFlightNumberText}
+                                        >
+                                          {value}
+                                        </Text>
+                                      </View>
+                                    ))}
+                                  </View>
+                                ) : null}
+                                {typeof disc.notes === "string" &&
+                                disc.notes.trim() ? (
+                                  <Text
+                                    numberOfLines={2}
+                                    style={styles.bagDiscNotes}
+                                  >
+                                    {disc.notes}
+                                  </Text>
+                                ) : null}
+                                <View style={styles.bagDiscActions}>
+                                  <Pressable
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Edit ${discName}`}
+                                    accessibilityState={{
+                                      disabled:
+                                        editingDiscId !== null ||
+                                        savingEditDiscId !== null ||
+                                        deletingDiscId !== null,
+                                    }}
+                                    disabled={
+                                      editingDiscId !== null ||
+                                      savingEditDiscId !== null ||
+                                      deletingDiscId !== null
+                                    }
+                                    onPress={() => startEditingDisc(disc)}
+                                    style={({ pressed }) => [
+                                      styles.editDiscButton,
+                                      (editingDiscId !== null ||
+                                        savingEditDiscId !== null ||
+                                        deletingDiscId !== null) &&
+                                        styles.disabledButton,
+                                      pressed &&
+                                        editingDiscId === null &&
+                                        savingEditDiscId === null &&
+                                        deletingDiscId === null &&
+                                        styles.pressedButton,
+                                    ]}
+                                  >
+                                    <Text style={styles.editDiscButtonText}>
+                                      Edit
+                                    </Text>
+                                  </Pressable>
+                                  <Pressable
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Delete ${discName} from bag`}
+                                    accessibilityState={{
+                                      disabled:
+                                        deletingDiscId !== null ||
+                                        editingDiscId !== null ||
+                                        savingEditDiscId !== null,
+                                    }}
+                                    disabled={
+                                      deletingDiscId !== null ||
+                                      editingDiscId !== null ||
+                                      savingEditDiscId !== null
+                                    }
+                                    onPress={() =>
+                                      confirmDeleteDisc(disc, discName)
+                                    }
+                                    style={({ pressed }) => [
+                                      styles.deleteDiscButton,
+                                      pressed &&
+                                        deletingDiscId === null &&
+                                        editingDiscId === null &&
+                                        savingEditDiscId === null &&
+                                        styles.pressedButton,
+                                    ]}
+                                  >
+                                    {deletingDiscId === disc.disc_id ? (
+                                      <ActivityIndicator
+                                        color="#a33a32"
+                                        size="small"
+                                      />
+                                    ) : (
+                                      <Text style={styles.deleteDiscButtonText}>
+                                        Delete
+                                      </Text>
+                                    )}
+                                  </Pressable>
+                                </View>
+                              </>
                             )}
-                          </Pressable>
+                          </View>
                         </View>
                       );
                     })}
@@ -1417,6 +2108,29 @@ const styles = StyleSheet.create({
     color: "#fff",
     fontSize: 17,
     fontWeight: "700",
+  },
+  voiceSearchButton: {
+    minHeight: 58,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 10,
+    borderWidth: 1,
+    borderColor: "#cbd8ce",
+    borderRadius: 16,
+    backgroundColor: "#fff",
+  },
+  disabledVoiceSearchButton: {
+    opacity: 0.55,
+  },
+  voiceSearchButtonLabel: {
+    color: "#1f6b49",
+    fontSize: 16,
+    fontWeight: "700",
+  },
+  voiceSearchButtonHint: {
+    color: "#64746a",
+    fontSize: 12,
+    marginTop: 3,
   },
   latestPhotoCard: {
     flexDirection: "row",
@@ -1602,10 +2316,29 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
   savedDiscCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
     marginTop: 24,
     padding: 16,
     borderRadius: 16,
     backgroundColor: "#e7f0e9",
+  },
+  savedDiscContent: {
+    flex: 1,
+  },
+  dismissSavedDiscButton: {
+    width: 40,
+    height: 40,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 20,
+  },
+  dismissSavedDiscButtonText: {
+    color: "#1f6b49",
+    fontSize: 24,
+    fontWeight: "600",
+    lineHeight: 28,
   },
   savedDiscTitle: {
     color: "#1f6b49",
@@ -1633,28 +2366,99 @@ const styles = StyleSheet.create({
     gap: 12,
     marginTop: 24,
   },
-  bagDiscCard: {
+  bagSearchHeading: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "space-between",
+  },
+  clearVoiceSearchButton: {
+    minHeight: 36,
+    justifyContent: "center",
+    paddingHorizontal: 10,
+  },
+  clearVoiceSearchButtonText: {
+    color: "#1f6b49",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  noBagSearchResults: {
+    color: "#64746a",
+    fontSize: 14,
+    lineHeight: 20,
+    paddingVertical: 12,
+  },
+  bagDiscCard: {
+    flexDirection: "row",
+    alignItems: "flex-start",
     gap: 12,
     padding: 12,
     borderRadius: 16,
     backgroundColor: "#fff",
   },
   bagDiscImage: {
-    width: 72,
-    height: 72,
+    width: 140,
+    height: 140,
     borderRadius: 12,
     backgroundColor: "#e5ebe4",
   },
   bagDiscImagePlaceholder: {
-    width: 72,
-    height: 72,
+    width: 96,
+    height: 96,
     borderRadius: 12,
     backgroundColor: "#e5ebe4",
   },
   bagDiscContent: {
     flex: 1,
+  },
+  bagDiscActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    marginTop: 12,
+  },
+  changeDiscPhotoButton: {
+    minHeight: 40,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 12,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: "#cbd8ce",
+    borderRadius: 10,
+    backgroundColor: "#f7f8f3",
+  },
+  changeDiscPhotoButtonText: {
+    color: "#1f6b49",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  editDiscButton: {
+    minHeight: 40,
+    minWidth: 56,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: "#1f6b49",
+  },
+  editDiscButtonText: {
+    color: "#fff",
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  cancelEditDiscButton: {
+    minHeight: 40,
+    minWidth: 64,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: "#e7f0e9",
+  },
+  cancelEditDiscButtonText: {
+    color: "#1f6b49",
+    fontSize: 13,
+    fontWeight: "700",
   },
   bagFlightNumberRow: {
     flexDirection: "row",
@@ -1680,10 +2484,10 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingHorizontal: 10,
     borderRadius: 10,
-    backgroundColor: "#fff1ef",
+    backgroundColor: "#a33a32",
   },
   deleteDiscButtonText: {
-    color: "#a33a32",
+    color: "#fff1ef",
     fontSize: 13,
     fontWeight: "700",
   },
