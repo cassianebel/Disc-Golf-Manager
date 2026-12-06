@@ -257,7 +257,7 @@ function normalizeVoiceSearchTerm(term: string): string {
     return "putt";
   }
   if (/^(?:mid|mids|midrange|midranges)$/.test(term)) {
-    return "midrange";
+    return "mid range";
   }
   if (/^drivers?$/.test(term)) {
     return "driver";
@@ -870,6 +870,8 @@ export default function App() {
   }
 
   async function submitCatalogSearch() {
+    Keyboard.dismiss();
+
     const apiBaseUrl = process.env.EXPO_PUBLIC_API_BASE_URL?.trim();
     if (!apiBaseUrl) {
       setSearchError(
@@ -1392,14 +1394,19 @@ export default function App() {
                   <View style={styles.formCard}>
                     <Pressable
                       accessibilityRole="button"
+                      accessibilityLabel="Back to matches"
                       onPress={() => {
                         setSelectedMatch(null);
                         setSaveError(null);
                       }}
-                      style={styles.backButton}
+                      style={({ pressed }) => [
+                        styles.secondaryButton,
+                        styles.secondaryCompactButton,
+                        pressed && styles.pressedButton,
+                      ]}
                     >
-                      <Text style={styles.backButtonLabel}>
-                        Back to matches
+                      <Text style={styles.secondaryButtonText}>
+                        ← Back to matches
                       </Text>
                     </Pressable>
                     <Text style={styles.queryTitle}>Review Disc Details</Text>
@@ -2643,6 +2650,13 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     backgroundColor: "#fff",
     paddingHorizontal: 20,
+  },
+  secondaryCompactButton: {
+    flex: 0,
+    alignSelf: "flex-start",
+    minHeight: 44,
+    paddingHorizontal: 12,
+    marginBottom: 14,
   },
   secondaryButtonText: {
     color: "#1f6b49",
